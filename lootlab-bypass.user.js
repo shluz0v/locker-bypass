@@ -1,0 +1,408 @@
+// ==UserScript==
+// @name         LootLabs & Ad-Link Locker Bypass
+// @namespace    https://github.com/shluz0v/locker-bypass
+// @version      1.0.0
+// @description  Bypass LootLabs and similar client-side ad-link lockers by decoding PUBLISHER_LINK locally. Falls back to server-side flow when needed.
+// @author       You
+// @match        *://loot-reward.com/*
+// @match        *://*.loot-reward.com/*
+// @match        *://lootlabs.com/*
+// @match        *://*.lootlabs.com/*
+// @match        *://unlockr.app/*
+// @match        *://*.unlockr.app/*
+// @grant        GM_xmlhttpRequest
+// @grant        GM_notification
+// @grant        unsafeWindow
+// @connect      *
+// @run-at       document-start
+// ==/UserScript==
+
+(() => {
+  'use strict';
+
+  // ============================================================
+  // Configuration
+  // ============================================================
+  const CONFIG = {
+    // Key offset for XOR decoding (LootLabs uses 5)
+    KEY_OFFSET: 5,
+
+    // Selectors for finding the config object on page
+    CONFIG_SELECTORS: [
+      // Direct global variable (most common)
+      () => window.p,
+      // In a script tag
+      () => {
+        const scripts = document.querySelectorAll('script');
+        for (const s of scripts) {
+          const match = s.textContent?.match(/let\s+p\s*=\s*(\{[\s\S]*?\});/);
+          if (match) {
+            try {
+              return new Function('return ' + match[1])();
+            } catch {}
+          }
+        }
+        return null;
+      },
+      // Inlined in page as window.p
+      () => window.p,
+    ],
+
+    // URL patterns that indicate a locker page
+    LOCKER_URL_PATTERNS: [
+      /loot-reward\.com\/t/,
+      /lootlabs/,
+      /unlockr/,
+    ],
+
+    // Whether to auto-redirect after decode
+    AUTO_REDIRECT: true,
+
+    // Show notification on success
+    NOTIFY: true,
+
+    // Debug logging
+    DEBUG: false,
+  };
+
+  // ============================================================
+  // Utility Functions
+  // ============================================================
+  const log = (...args) => {
+    if (CONFIG.DEBUG) console.log('[LockerBypass]', ...args);
+  };
+
+  const warn = (...args) => console.warn('[LockerBypass]', ...args);
+
+  const error = (...args) => console.error('[LockerBypass]', ...args);
+
+  const notify = (title, text) => {
+    if (!CONFIG.NOTIFY) return;
+    if (typeof GM_notification === 'function') {
+      GM_notification({ title, text, timeout: 3000 });
+    } else if (typeof unsafeWindow !== 'undefined' && unsafeWindow.Notification) {
+      new unsafeWindow.Notification(title, { body: text });
+    }
+  };
+
+  // ============================================================
+  // Core Decoding Logic
+  // ============================================================
+  /**
+   * Decodes a LootLabs PUBLISHER_LINK
+   * @param {string} encoded - Base64 encoded PUBLISHER_LINK
+   * @param {number} keyOffset - Number of bytes to use as XOR key (default: 5)
+   * @returns {string|null} Decoded URL or null on failure
+   */
+  function decodePublisherLink(encoded, keyOffset = CONFIG.KEY_OFFSET) {
+    try {
+      if (!encoded || typeof encoded !== 'string') {
+        log('No encoded string provided');
+        return null;
+      }
+
+      // Step 1: Base64 decode
+      let decoded;
+      try {
+        decoded = atob(encoded);
+      } catch (e) {
+        // Try URL-safe base64
+        const normalized = encoded.replace(/-/g, '+').replace(/_/g, '/');
+        const padded = normalized + '='.repeat((4 - normalized.length % 4) % 4);
+        decoded = atob(padded);
+      }
+
+      // Convert to Uint8Array for byte manipulation
+      const bytes = new Uint8Array(decoded.length);
+      for (let i = 0; i < decoded.length; i++) {
+        bytes[i] = decoded.charCodeAt(i);
+      }
+
+      if (bytes.length <= keyOffset) {
+        warn('Decoded data too short for key offset');
+        return null;
+      }
+
+      // Step 2: Extract key (first keyOffset bytes)
+      const key = bytes.slice(0, keyOffset);
+
+      // Step 3: XOR the rest with the key (cycling)
+      const data = bytes.slice(keyOffset);
+      const result = new Uint8Array(data.length);
+      for (let i = 0; i < data.length; i++) {
+        result[i] = data[i] ^ key[i % key.length];
+      }
+
+      // Step 4: Convert back to string
+      let url = '';
+      for (const byte of result) {
+        url += String.fromCharCode(byte);
+      }
+
+      // Validate it's a URL
+      if (!url.startsWith('http://') && !url.startsWith('https://')) {
+        warn('Decoded result does not look like a URL:', url);
+        return null;
+      }
+
+      log('Successfully decoded URL:', url);
+      return url;
+    } catch (e) {
+      error('Failed to decode PUBLISHER_LINK:', e);
+      return null;
+    }
+  }
+
+  // ============================================================
+  // Config Extraction
+  // ============================================================
+  /**
+   * Attempts to extract the config object (p) from the page
+   * @returns {Object|null} Config object or null
+   */
+  function extractConfig() {
+    // Try direct global
+    if (window.p && window.p.PUBLISHER_LINK) {
+      log('Found config in window.p');
+      return window.p;
+    }
+
+    // Try common variable names
+    const candidates = ['p', 'pageConfig', 'lockerConfig', 'llConfig', 'data'];
+    for (const name of candidates) {
+      if (window[name] && window[name].PUBLISHER_LINK) {
+        log(`Found config in window.${name}`);
+        return window[name];
+      }
+    }
+
+    // Search in script tags
+    const scripts = document.querySelectorAll('script');
+    for (const script of scripts) {
+      const content = script.textContent || script.innerText || '';
+      if (content.includes('PUBLISHER_LINK')) {
+        // Try to extract the p object
+        const patterns = [
+          /let\s+p\s*=\s*(\{[\s\S]*?\});/,
+          /var\s+p\s*=\s*(\{[\s\S]*?\});/,
+          /const\s+p\s*=\s*(\{[\s\S]*?\});/,
+          /p\s*=\s*(\{[\s\S]*?\});/,
+          /window\.p\s*=\s*(\{[\s\S]*?\});/,
+        ];
+        for (const pattern of patterns) {
+          const match = content.match(pattern);
+          if (match) {
+            try {
+              const obj = new Function('return ' + match[1])();
+              if (obj.PUBLISHER_LINK) {
+                log('Found config in script tag');
+                return obj;
+              }
+            } catch {}
+          }
+        }
+      }
+    }
+
+    // Check for data attributes on body or specific elements
+    const body = document.body;
+    if (body) {
+      for (const attr of body.attributes) {
+        if (attr.name.startsWith('data-') && attr.value.includes('PUBLISHER_LINK')) {
+          try {
+            return JSON.parse(attr.value);
+          } catch {}
+        }
+      }
+    }
+
+    return null;
+  }
+
+  // ============================================================
+  // Unlocker Code Handling (Unlockr.app)
+  // ============================================================
+  /**
+   * Attempts to extract unlocker code from page if present
+   * @returns {string|null} Unlocker code or null
+   */
+  function extractUnlockerCode() {
+    // Check for code input fields
+    const codeInputs = document.querySelectorAll('input[id^="unlockerCode"], input[name*="code" i], .code-box');
+    if (codeInputs.length > 0) {
+      const code = Array.from(codeInputs)
+        .map(input => input.value)
+        .join('');
+      if (code.length > 0) return code;
+    }
+
+    // Check for code in URL params
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('code')) return params.get('code');
+    if (params.has('unlock_code')) return params.get('unlock_code');
+
+    return null;
+  }
+
+  // ============================================================
+  // Main Bypass Logic
+  // ============================================================
+  async function attemptBypass() {
+    // Check if we're on a locker page
+    const isLockerPage = CONFIG.LOCKER_URL_PATTERNS.some(p => p.test(window.location.href));
+    if (!isLockerPage) {
+      log('Not a locker page, skipping');
+      return false;
+    }
+
+    log('Locker page detected, attempting bypass...');
+
+    // Extract config
+    const config = extractConfig();
+    if (!config) {
+      warn('Could not extract config object');
+      return false;
+    }
+
+    const publisherLink = config.PUBLISHER_LINK;
+    if (!publisherLink) {
+      warn('No PUBLISHER_LINK found in config');
+      return false;
+    }
+
+    log('Found PUBLISHER_LINK, decoding...');
+
+    // Decode the link
+    const url = decodePublisherLink(publisherLink);
+    if (!url) {
+      warn('Failed to decode PUBLISHER_LINK');
+      return false;
+    }
+
+    log('Decoded URL:', url);
+
+    // Check for unlocker code
+    const unlockerCode = extractUnlockerCode();
+    if (unlockerCode) {
+      log('Found unlocker code:', unlockerCode);
+      // Append code to URL if needed
+      const separator = url.includes('?') ? '&' : '?';
+      url += `${separator}code=${encodeURIComponent(unlockerCode)}`;
+    }
+
+    // Notify user
+    notify('Locker Bypass', `Redirecting to: ${url}`);
+
+    // Redirect
+    if (CONFIG.AUTO_REDIRECT) {
+      log('Redirecting...');
+      window.location.href = url;
+    }
+
+    return true;
+  }
+
+  // ============================================================
+  // Fallback: Server-side validation handling
+  // ============================================================
+  /**
+   * When client-side decoding fails, we may need to complete tasks
+   * or wait for server-side validation. This sets up observers
+   * to catch the unlock moment.
+   */
+  function setupFallbackObserver() {
+    // Watch for unlock button becoming enabled
+    const unlockBtn = document.getElementById('unlockBtn');
+    if (unlockBtn) {
+      const observer = new MutationObserver(() => {
+        if (!unlockBtn.disabled) {
+          log('Unlock button enabled - server-side validation complete');
+          notify('Locker Bypass', 'Tasks completed! Click Claim Reward.');
+          observer.disconnect();
+        }
+      });
+      observer.observe(unlockBtn, { attributes: true, attributeFilter: ['disabled'] });
+    }
+
+    // Watch for URL change via postMessage (some lockers use iframe)
+    window.addEventListener('message', (event) => {
+      if (event.data?.url && typeof event.data.url === 'string') {
+        if (event.data.url.startsWith('http')) {
+          log('Received URL via postMessage:', event.data.url);
+          notify('Locker Bypass', 'Redirecting...');
+          if (CONFIG.AUTO_REDIRECT) window.location.href = event.data.url;
+        }
+      }
+    });
+
+    // Watch for successful task completion indicators
+    const readyText = document.getElementById('readyText');
+    if (readyText) {
+      const observer = new MutationObserver(() => {
+        if (readyText.classList.contains('show') || readyText.style.display !== 'none') {
+          log('Mission complete text shown');
+          notify('Locker Bypass', 'Mission complete! Redirecting...');
+          observer.disconnect();
+        }
+      });
+      observer.observe(readyText, { attributes: true, attributeFilter: ['class', 'style'] });
+    }
+  }
+
+  // ============================================================
+  // Initialization
+  // ============================================================
+  function init() {
+    log('Initializing Locker Bypass');
+
+    // Try immediate bypass
+    attemptBypass().then(success => {
+      if (!success) {
+        log('Immediate bypass failed, setting up fallback observer');
+        setupFallbackObserver();
+      }
+    });
+
+    // Also try when DOM is ready (for dynamically loaded configs)
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', () => {
+        setTimeout(() => attemptBypass().then(success => {
+          if (!success) setupFallbackObserver();
+        }), 500);
+      });
+    } else {
+      setTimeout(() => attemptBypass().then(success => {
+        if (!success) setupFallbackObserver();
+      }), 500);
+    }
+
+    // Periodic retry for SPAs
+    let retries = 0;
+    const maxRetries = 10;
+    const interval = setInterval(() => {
+      if (retries >= maxRetries) {
+        clearInterval(interval);
+        return;
+      }
+      retries++;
+      attemptBypass().then(success => {
+        if (success) clearInterval(interval);
+      });
+    }, 2000);
+  }
+
+  // Start
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+
+  // Expose for debugging
+  window.LockerBypass = {
+    decodePublisherLink,
+    extractConfig,
+    attemptBypass,
+    CONFIG,
+  };
+})();

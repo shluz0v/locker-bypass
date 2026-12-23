@@ -1,0 +1,21 @@
+# Raw saved page and scraped assets
+t.htm
+t_files/
+
+# Local secrets and environment configuration
+.env
+.env.*
+!.env.example
+
+# Temporary, backup, and local test artifacts
+*.bak
+*.backup
+*.log
+*.orig
+*.rej
+*.swp
+*.temp
+*.tmp
+*~
+coverage/
+node_modules/
