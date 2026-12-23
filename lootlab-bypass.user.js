@@ -63,7 +63,93 @@
 
     // Debug logging
     DEBUG: false,
+
+    // Dry run mode - log only, don't redirect
+    DRY_RUN: false,
+
+    // Enable redirect loop guards
+    REDIRECT_GUARD: true,
+
+    // Max redirects per unique target URL per session
+    MAX_REDIRECTS_PER_URL: 1,
   };
+
+  // Known locker domains - never redirect to these
+  const LOCKER_DOMAINS = [
+    'loot-reward.com',
+    'lootlabs.com',
+    'unlockr.app',
+    'web.unlockr.app',
+  ];
+
+  function isLockerDomain(url) {
+    try {
+      const hostname = new URL(url).hostname.replace(/^www\./, '');
+      return LOCKER_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d));
+    } catch {
+      return false;
+    }
+  }
+
+  function checkRedirectGuard(targetUrl) {
+    if (!CONFIG.REDIRECT_GUARD) return true;
+
+    // 1. Must be valid HTTP/HTTPS URL
+    let parsed;
+    try {
+      parsed = new URL(targetUrl);
+    } catch {
+      warn('Redirect guard: invalid URL:', targetUrl);
+      return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      warn('Redirect guard: not http(s):', targetUrl);
+      return false;
+    }
+
+    // 2. Must not be a locker domain
+    if (isLockerDomain(targetUrl)) {
+      warn('Redirect guard: target is a locker domain:', targetUrl);
+      return false;
+    }
+
+    // 3. Must not equal current page URL
+    if (targetUrl === window.location.href) {
+      warn('Redirect guard: target equals current URL (loop):', targetUrl);
+      return false;
+    }
+
+    // 4. SessionStorage loop guard - max redirects per URL
+    const key = 'lockerBypassRedirects';
+    let counts;
+    try {
+      const stored = sessionStorage.getItem(key);
+      counts = stored ? JSON.parse(stored) : {};
+      if (!counts || typeof counts !== 'object' || Array.isArray(counts)) {
+        throw new Error('Invalid redirect counter');
+      }
+    } catch {
+      warn('Redirect guard: session storage unavailable');
+      return false;
+    }
+
+    const count = counts[targetUrl] || 0;
+    if (count >= CONFIG.MAX_REDIRECTS_PER_URL) {
+      warn('Redirect guard: max redirects reached for:', targetUrl);
+      return false;
+    }
+
+    // Increment and store
+    counts[targetUrl] = count + 1;
+    try {
+      sessionStorage.setItem(key, JSON.stringify(counts));
+    } catch {
+      warn('Redirect guard: could not save session redirect count');
+      return false;
+    }
+
+    return true;
+  }
 
   // ============================================================
   // Utility Functions
@@ -161,11 +247,28 @@
    * @returns {Object|null} Config object or null
    */
   function extractConfig() {
-    // 1. Scan inline scripts for direct PUBLISHER_LINK assignment
-    // Matches: p['PUBLISHER_LINK'] = '...', p["PUBLISHER_LINK"] = "...", p.PUBLISHER_LINK = '...'
+    // 1. Check window.p (for var/legacy declarations)
+    if (window.p && window.p.PUBLISHER_LINK) {
+      log('Found PUBLISHER_LINK in window.p (global var)');
+      return window.p;
+    }
+
+    // 2. Scan inline scripts for PUBLISHER_LINK assignment
+    // Works regardless of variable name: p, t, config, data, etc.
+    // Matches: ANY_VAR['PUBLISHER_LINK'] = '...', ANY_VAR["PUBLISHER_LINK"] = "...", ANY_VAR.PUBLISHER_LINK = '...'
     const linkPatterns = [
-      /p\s*\[\s*['"]PUBLISHER_LINK['"]\s*\]\s*=\s*['"]([^'"]+)['"]/,
-      /p\s*\.\s*PUBLISHER_LINK\s*=\s*['"]([^'"]+)['"]/,
+      // Bracket notation with any variable name
+      /\b(\w+)\s*\[\s*['"]PUBLISHER_LINK['"]\s*\]\s*=\s*['"]([^'"]+)['"]/,
+      // Dot notation with any variable name
+      /\b(\w+)\s*\.\s*PUBLISHER_LINK\s*=\s*['"]([^'"]+)['"]/,
+    ];
+
+    // Also look for full object assignments with any variable name
+    const objectPatterns = [
+      /let\s+(\w+)\s*=\s*(\{[\s\S]*?\});/,
+      /var\s+(\w+)\s*=\s*(\{[\s\S]*?\});/,
+      /const\s+(\w+)\s*=\s*(\{[\s\S]*?\});/,
+      /(\w+)\s*=\s*(\{[\s\S]*?\});/,
     ];
 
     const scripts = document.querySelectorAll('script');
@@ -173,41 +276,64 @@
       const content = script.textContent || script.innerText || '';
       if (!content.includes('PUBLISHER_LINK')) continue;
 
+      // 2a. Try direct assignment patterns first (most reliable)
       for (const pattern of linkPatterns) {
         const match = content.match(pattern);
         if (match) {
-          log('Found PUBLISHER_LINK in inline script via regex:', match[1].slice(0, 50) + '...');
-          return { PUBLISHER_LINK: match[1] };
+          const varName = match[1];
+          const link = match[2];
+          log(`Found PUBLISHER_LINK in inline script via ${varName}['PUBLISHER_LINK'] assignment`);
+          return { PUBLISHER_LINK: link };
         }
       }
 
-      // Fallback: try to extract full p object (for other config values)
-      const objectPatterns = [
-        /let\s+p\s*=\s*(\{[\s\S]*?\});/,
-        /var\s+p\s*=\s*(\{[\s\S]*?\});/,
-        /const\s+p\s*=\s*(\{[\s\S]*?\});/,
-        /p\s*=\s*(\{[\s\S]*?\});/,
-        /window\.p\s*=\s*(\{[\s\S]*?\});/,
-      ];
+      // 2b. Try to extract full config object (for other config values)
       for (const pattern of objectPatterns) {
         const match = content.match(pattern);
         if (match) try {
-          const obj = new Function('return ' + match[1])();
+          const varName = match[1];
+          const obj = new Function('return ' + match[2])();
           if (obj.PUBLISHER_LINK) {
-            log('Found full config object in script');
+            log(`Found full config object in script (variable: ${varName})`);
             return obj;
           }
         } catch {}
       }
     }
 
-    // 3. Check window.p for legacy var declarations
-    if (window.p && window.p.PUBLISHER_LINK) {
-      log('Found PUBLISHER_LINK in window.p');
-      return window.p;
+    // 3. Fallback: Check for common global variable names that might hold the config
+    const commonGlobals = ['p', 'pageConfig', 'lockerConfig', 'llConfig', 'data', 'config', 't', 'settings'];
+    for (const name of commonGlobals) {
+      if (window[name] && window[name].PUBLISHER_LINK) {
+        log(`Found PUBLISHER_LINK in window.${name} (global)`);
+        return window[name];
+      }
     }
 
-    // 4. Check data attributes on body or specific elements
+    // 4. Check if we're in an iframe/embedded page (like t.htm) and try parent
+    try {
+      if (window.parent && window.parent !== window) {
+        if (window.parent.p && window.parent.p.PUBLISHER_LINK) {
+          log('Found PUBLISHER_LINK in parent window.p');
+          return window.parent.p;
+        }
+        // Also scan parent scripts
+        const parentScripts = window.parent.document.querySelectorAll('script');
+        for (const script of parentScripts) {
+          const content = script.textContent || script.innerText || '';
+          if (!content.includes('PUBLISHER_LINK')) continue;
+          for (const pattern of linkPatterns) {
+            const match = content.match(pattern);
+            if (match) {
+              log('Found PUBLISHER_LINK in parent window script');
+              return { PUBLISHER_LINK: match[2] };
+            }
+          }
+        }
+      }
+    } catch {}
+
+    // 5. Check data attributes on body or specific elements
     const body = document.body;
     if (body) {
       for (const attr of body.attributes) {
@@ -223,6 +349,11 @@
       }
     }
 
+    // 6. Final diagnostic log (only once, not on every retry)
+    if (!window._lockerBypassLogged) {
+      window._lockerBypassLogged = true;
+      warn('PUBLISHER_LINK not found. Checked: window.p, inline scripts (direct assignment & full object), common globals (p, pageConfig, lockerConfig, llConfig, data, config, t, settings), parent window, body data attributes. Page may use a different variable name or load config dynamically.');
+    }
     return null;
   }
 
@@ -286,7 +417,7 @@
       return false;
     }
 
-    log('Decoded URL:', url);
+    log('Decoded target URL:', url);
 
     // Check for unlocker code
     const unlockerCode = extractUnlockerCode();
@@ -302,8 +433,14 @@
 
     // Redirect
     if (CONFIG.AUTO_REDIRECT) {
-      log('Redirecting...');
-      window.location.href = url;
+      if (CONFIG.DRY_RUN) {
+        log('[DRY RUN] Would redirect to:', url);
+      } else if (checkRedirectGuard(url)) {
+        log('Redirecting...');
+        window.location.href = url;
+      } else {
+        log('Redirect blocked by guard');
+      }
     }
 
     return true;
@@ -337,7 +474,16 @@
         if (event.data.url.startsWith('http')) {
           log('Received URL via postMessage:', event.data.url);
           notify('Locker Bypass', 'Redirecting...');
-          if (CONFIG.AUTO_REDIRECT) window.location.href = event.data.url;
+          if (CONFIG.AUTO_REDIRECT) {
+            if (CONFIG.DRY_RUN) {
+              log('[DRY RUN] Would redirect to:', event.data.url);
+            } else if (checkRedirectGuard(event.data.url)) {
+              log('Redirecting...');
+              window.location.href = event.data.url;
+            } else {
+              log('PostMessage redirect blocked by guard');
+            }
+          }
         }
       }
     });

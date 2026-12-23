@@ -50,6 +50,27 @@ The default `@match` rules cover the domains listed below. To add a domain, add 
 - `unlockr.app` and subdomains
 - `web.unlockr.app`
 
+## Redirect Loop Guards
+
+Before redirecting, the guard requires all of the following:
+
+1. The target parses with `new URL()` and uses exactly `http://` or `https://`.
+2. The target is not a locker domain: `loot-reward.com`, `lootlabs.com`, `unlockr.app`, or `web.unlockr.app` (including subdomains).
+3. The target is not the current page URL.
+4. The per-session `sessionStorage` counter allows another redirect to that exact target URL.
+
+The guard fails closed if session storage cannot be read or updated. Redirect checks run when the redirect guard is enabled.
+
+## Redirect Configuration
+
+| Option | Default | Description |
+|---|---:|---|
+| `dryRun` / `DRY_RUN` | `false` | Log the target without redirecting. |
+| `redirectGuard` / `REDIRECT_GUARD` | `true` | Enable all redirect loop guards. |
+| `maxRedirectsPerUrl` / `MAX_REDIRECTS_PER_URL` | `1` | Maximum redirects to one unique target URL per session. |
+
+Change `dryRun` or `DRY_RUN` directly in the script configuration when testing.
+
 ## Debugging
 
 Enable debug logging in the userscript configuration where available, then inspect the browser console. Extraction logs identify the source:
@@ -60,6 +81,8 @@ Enable debug logging in the userscript configuration where available, then inspe
 - `[LockerBypass] Found PUBLISHER_LINK in body data attribute`
 
 If no source matches, the core library logs a diagnostic beginning with `[LockerBypass] PUBLISHER_LINK not found`.
+
+Redirect-related logs include `Decoded target URL: ...`, `[DRY RUN] Would redirect to: ...`, `Redirect blocked by guard`, `Redirect guard: target is a locker domain`, and `Fallback target URL: ...`. Some messages are emitted only when debug logging is enabled; guard warnings are written to the console directly.
 
 ## Core Library
 

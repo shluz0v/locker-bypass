@@ -418,8 +418,19 @@ class LockerBypass {
       debug: false,
       onSuccess: null,
       onError: null,
+      dryRun: false,              // Log-only mode, don't redirect
+      redirectGuard: true,        // Enable redirect loop guards
+      maxRedirectsPerUrl: 1,      // Max redirects per unique target URL per session
       ...options,
     };
+
+    // Known locker domains - never redirect to these
+    this.LOCKER_DOMAINS = [
+      'loot-reward.com',
+      'lootlabs.com',
+      'unlockr.app',
+      'web.unlockr.app',
+    ];
 
     this.provider = null;
     this.config = null;
@@ -452,6 +463,85 @@ class LockerBypass {
    */
   error(...args) {
     console.error('[LockerBypass]', ...args);
+  }
+
+  /**
+   * Check if a hostname is a known locker domain
+   * @param {string} url - URL to check
+   * @returns {boolean}
+   */
+  isLockerDomain(url) {
+    try {
+      const hostname = new URL(url).hostname.replace(/^www\./, '');
+      return this.LOCKER_DOMAINS.some(d => hostname === d || hostname.endsWith('.' + d));
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Check redirect guard conditions
+   * @param {string} targetUrl - Target URL to validate
+   * @returns {boolean} True if redirect is allowed
+   */
+  checkRedirectGuard(targetUrl) {
+    if (!this.options.redirectGuard) return true;
+
+    // 1. Must be valid HTTP/HTTPS URL
+    let parsed;
+    try {
+      parsed = new URL(targetUrl);
+    } catch {
+      this.warn('Redirect guard: invalid URL:', targetUrl);
+      return false;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      this.warn('Redirect guard: not http(s):', targetUrl);
+      return false;
+    }
+
+    // 2. Must not be a locker domain
+    if (this.isLockerDomain(targetUrl)) {
+      this.warn('Redirect guard: target is a locker domain:', targetUrl);
+      return false;
+    }
+
+    // 3. Must not equal current page URL
+    if (targetUrl === window.location.href) {
+      this.warn('Redirect guard: target equals current URL (loop):', targetUrl);
+      return false;
+    }
+
+    // 4. SessionStorage loop guard - max redirects per URL
+    const key = 'lockerBypassRedirects';
+    let counts;
+    try {
+      const stored = sessionStorage.getItem(key);
+      counts = stored ? JSON.parse(stored) : {};
+      if (!counts || typeof counts !== 'object' || Array.isArray(counts)) {
+        throw new Error('Invalid redirect counter');
+      }
+    } catch {
+      this.warn('Redirect guard: session storage unavailable');
+      return false;
+    }
+
+    const count = counts[targetUrl] || 0;
+    if (count >= this.options.maxRedirectsPerUrl) {
+      this.warn('Redirect guard: max redirects reached for:', targetUrl);
+      return false;
+    }
+
+    // Increment and store
+    counts[targetUrl] = count + 1;
+    try {
+      sessionStorage.setItem(key, JSON.stringify(counts));
+    } catch {
+      this.warn('Redirect guard: could not save session redirect count');
+      return false;
+    }
+
+    return true;
   }
 
   /**
@@ -551,11 +641,18 @@ class LockerBypass {
       }
 
       // Success
+      this.log('Decoded target URL:', url);
       this.notify('Locker Bypass', `Redirecting to: ${url}`);
 
       if (this.options.autoRedirect) {
-        this.log('Redirecting...');
-        window.location.href = url;
+        if (this.options.dryRun) {
+          this.log('[DRY RUN] Would redirect to:', url);
+        } else if (this.checkRedirectGuard(url)) {
+          this.log('Redirecting...');
+          window.location.href = url;
+        } else {
+          this.log('Redirect blocked by guard');
+        }
       }
 
       const result = {
@@ -583,11 +680,20 @@ class LockerBypass {
    */
   setupFallback() {
     if (this.provider?.setupFallback) {
-      this.provider.setupFallback((url) => {
-        this.log('Fallback triggered, got URL:', url);
+      this.provider.setupFallback((fallbackUrl) => {
+        this.log('Fallback triggered, got URL:', fallbackUrl);
         this.notify('Locker Bypass', 'Tasks complete! Redirecting...');
-        if (this.options.autoRedirect && url) {
-          window.location.href = url;
+        const targetUrl = fallbackUrl || this.decodedUrl;
+        if (targetUrl && this.options.autoRedirect) {
+          this.log('Fallback target URL:', targetUrl);
+          if (this.options.dryRun) {
+            this.log('[DRY RUN] Would redirect to:', targetUrl);
+          } else if (this.checkRedirectGuard(targetUrl)) {
+            this.log('Redirecting...');
+            window.location.href = targetUrl;
+          } else {
+            this.log('Fallback redirect blocked by guard');
+          }
         }
       });
     }
