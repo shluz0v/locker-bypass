@@ -161,56 +161,63 @@
    * @returns {Object|null} Config object or null
    */
   function extractConfig() {
-    // Try direct global
-    if (window.p && window.p.PUBLISHER_LINK) {
-      log('Found config in window.p');
-      return window.p;
-    }
+    // 1. Scan inline scripts for direct PUBLISHER_LINK assignment
+    // Matches: p['PUBLISHER_LINK'] = '...', p["PUBLISHER_LINK"] = "...", p.PUBLISHER_LINK = '...'
+    const linkPatterns = [
+      /p\s*\[\s*['"]PUBLISHER_LINK['"]\s*\]\s*=\s*['"]([^'"]+)['"]/,
+      /p\s*\.\s*PUBLISHER_LINK\s*=\s*['"]([^'"]+)['"]/,
+    ];
 
-    // Try common variable names
-    const candidates = ['p', 'pageConfig', 'lockerConfig', 'llConfig', 'data'];
-    for (const name of candidates) {
-      if (window[name] && window[name].PUBLISHER_LINK) {
-        log(`Found config in window.${name}`);
-        return window[name];
-      }
-    }
-
-    // Search in script tags
     const scripts = document.querySelectorAll('script');
     for (const script of scripts) {
       const content = script.textContent || script.innerText || '';
-      if (content.includes('PUBLISHER_LINK')) {
-        // Try to extract the p object
-        const patterns = [
-          /let\s+p\s*=\s*(\{[\s\S]*?\});/,
-          /var\s+p\s*=\s*(\{[\s\S]*?\});/,
-          /const\s+p\s*=\s*(\{[\s\S]*?\});/,
-          /p\s*=\s*(\{[\s\S]*?\});/,
-          /window\.p\s*=\s*(\{[\s\S]*?\});/,
-        ];
-        for (const pattern of patterns) {
-          const match = content.match(pattern);
-          if (match) {
-            try {
-              const obj = new Function('return ' + match[1])();
-              if (obj.PUBLISHER_LINK) {
-                log('Found config in script tag');
-                return obj;
-              }
-            } catch {}
-          }
+      if (!content.includes('PUBLISHER_LINK')) continue;
+
+      for (const pattern of linkPatterns) {
+        const match = content.match(pattern);
+        if (match) {
+          log('Found PUBLISHER_LINK in inline script via regex:', match[1].slice(0, 50) + '...');
+          return { PUBLISHER_LINK: match[1] };
         }
+      }
+
+      // Fallback: try to extract full p object (for other config values)
+      const objectPatterns = [
+        /let\s+p\s*=\s*(\{[\s\S]*?\});/,
+        /var\s+p\s*=\s*(\{[\s\S]*?\});/,
+        /const\s+p\s*=\s*(\{[\s\S]*?\});/,
+        /p\s*=\s*(\{[\s\S]*?\});/,
+        /window\.p\s*=\s*(\{[\s\S]*?\});/,
+      ];
+      for (const pattern of objectPatterns) {
+        const match = content.match(pattern);
+        if (match) try {
+          const obj = new Function('return ' + match[1])();
+          if (obj.PUBLISHER_LINK) {
+            log('Found full config object in script');
+            return obj;
+          }
+        } catch {}
       }
     }
 
-    // Check for data attributes on body or specific elements
+    // 3. Check window.p for legacy var declarations
+    if (window.p && window.p.PUBLISHER_LINK) {
+      log('Found PUBLISHER_LINK in window.p');
+      return window.p;
+    }
+
+    // 4. Check data attributes on body or specific elements
     const body = document.body;
     if (body) {
       for (const attr of body.attributes) {
         if (attr.name.startsWith('data-') && attr.value.includes('PUBLISHER_LINK')) {
           try {
-            return JSON.parse(attr.value);
+            const config = JSON.parse(attr.value);
+            if (config.PUBLISHER_LINK) {
+              log('Found PUBLISHER_LINK in body data attribute');
+              return config;
+            }
           } catch {}
         }
       }

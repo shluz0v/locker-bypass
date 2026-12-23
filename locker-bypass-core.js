@@ -121,31 +121,112 @@ function debounce(fn, ms) {
  * @returns {LockerConfig|null}
  */
 function extractLootLabsConfig() {
-  // Direct global
-  if (window.p && window.p.PUBLISHER_LINK) return window.p;
+  // 1. Scan inline scripts for PUBLISHER_LINK assignment
+  // Works regardless of variable name: p, t, config, data, etc.
+  // Matches: ANY_VAR['PUBLISHER_LINK'] = '...', ANY_VAR["PUBLISHER_LINK"] = "...", ANY_VAR.PUBLISHER_LINK = '...'
+  const linkPatterns = [
+    // Bracket notation with any variable name
+    /\b(\w+)\s*\[\s*['"]PUBLISHER_LINK['"]\s*\]\s*=\s*['"]([^'"]+)['"]/,
+    // Dot notation with any variable name
+    /\b(\w+)\s*\.\s*PUBLISHER_LINK\s*=\s*['"]([^'"]+)['"]/,
+  ];
 
-  // Search scripts
+  // Also look for full object assignments with any variable name
+  const objectPatterns = [
+    /let\s+(\w+)\s*=\s*(\{[\s\S]*?\});/,
+    /var\s+(\w+)\s*=\s*(\{[\s\S]*?\});/,
+    /const\s+(\w+)\s*=\s*(\{[\s\S]*?\});/,
+    /(\w+)\s*=\s*(\{[\s\S]*?\});/,
+  ];
+
   const scripts = document.querySelectorAll('script');
   for (const script of scripts) {
     const content = script.textContent || '';
-    if (content.includes('PUBLISHER_LINK')) {
-      const patterns = [
-        /let\s+p\s*=\s*(\{[\s\S]*?\});/,
-        /var\s+p\s*=\s*(\{[\s\S]*?\});/,
-        /const\s+p\s*=\s*(\{[\s\S]*?\});/,
-        /p\s*=\s*(\{[\s\S]*?\});/,
-        /window\.p\s*=\s*(\{[\s\S]*?\});/,
-      ];
-      for (const pattern of patterns) {
-        const match = content.match(pattern);
-        if (match) {
-          try {
-            const obj = new Function('return ' + match[1])();
-            if (obj.PUBLISHER_LINK) return obj;
-          } catch {}
+    if (!content.includes('PUBLISHER_LINK')) continue;
+
+    // 2a. Try direct assignment patterns first (most reliable)
+    for (const pattern of linkPatterns) {
+      const match = content.match(pattern);
+      if (match) {
+        const varName = match[1];
+        const link = match[2];
+        console.log(`[LockerBypass] Found PUBLISHER_LINK in inline script via ${varName}['PUBLISHER_LINK'] assignment`);
+        return { PUBLISHER_LINK: link };
+      }
+    }
+
+    // 2b. Try to extract full config object (for other config values)
+    for (const pattern of objectPatterns) {
+      const match = content.match(pattern);
+      if (match) try {
+        const varName = match[1];
+        const obj = new Function('return ' + match[2])();
+        if (obj.PUBLISHER_LINK) {
+          console.log(`[LockerBypass] Found full config object in script (variable: ${varName})`);
+          return obj;
+        }
+      } catch {}
+    }
+  }
+
+  // 3. Check window.p for legacy var declarations
+  if (window.p && window.p.PUBLISHER_LINK) {
+    console.log('[LockerBypass] Found PUBLISHER_LINK in window.p (global var)');
+    return window.p;
+  }
+
+  // 4. Check data attributes on body
+  const body = document.body;
+  if (body) {
+    for (const attr of body.attributes) {
+      if (attr.name.startsWith('data-') && attr.value.includes('PUBLISHER_LINK')) {
+        try {
+          const config = JSON.parse(attr.value);
+          if (config.PUBLISHER_LINK) {
+            console.log('[LockerBypass] Found PUBLISHER_LINK in body data attribute');
+            return config;
+          }
+        } catch {}
+      }
+    }
+  }
+
+  // Additional fallback: common global variable names
+  const commonGlobals = ['p', 'pageConfig', 'lockerConfig', 'llConfig', 'data', 'config', 't', 'settings'];
+  for (const name of commonGlobals) {
+    if (window[name] && window[name].PUBLISHER_LINK) {
+      console.log(`[LockerBypass] Found PUBLISHER_LINK in window.${name} (global)`);
+      return window[name];
+    }
+  }
+
+  // 4. Check if we're in an iframe/embedded page (like t.htm) and try parent
+  try {
+    if (window.parent && window.parent !== window) {
+      if (window.parent.p && window.parent.p.PUBLISHER_LINK) {
+        console.log('[LockerBypass] Found PUBLISHER_LINK in parent window.p');
+        return window.parent.p;
+      }
+      // Also scan parent scripts
+      const parentScripts = window.parent.document.querySelectorAll('script');
+      for (const script of parentScripts) {
+        const content = script.textContent || '';
+        if (!content.includes('PUBLISHER_LINK')) continue;
+        for (const pattern of linkPatterns) {
+          const match = content.match(pattern);
+          if (match) {
+            console.log('[LockerBypass] Found PUBLISHER_LINK in parent window script');
+            return { PUBLISHER_LINK: match[2] };
+          }
         }
       }
     }
+  } catch {}
+
+  // 5. Final diagnostic log (only once, not on every retry)
+  if (!window._lockerBypassLogged) {
+    window._lockerBypassLogged = true;
+    console.warn('[LockerBypass] PUBLISHER_LINK not found. Checked: window.p, inline scripts (direct assignment & full object), common globals (p, pageConfig, lockerConfig, llConfig, data, config, t, settings), parent window. Page may use a different variable name or load config dynamically.');
   }
   return null;
 }

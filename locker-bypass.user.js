@@ -80,23 +80,67 @@
     urlPatterns: [/loot-reward\.com\/t/, /lootlabs/],
     keyOffset: 5,
     extractConfig() {
-      if (window.p && window.p.PUBLISHER_LINK) return window.p;
+      // 1. Scan inline scripts for direct PUBLISHER_LINK assignment
+      // Matches: p['PUBLISHER_LINK'] = '...', p["PUBLISHER_LINK"] = "...", p.PUBLISHER_LINK = '...'
+      const linkPatterns = [
+        /p\s*\[\s*['"]PUBLISHER_LINK['"]\s*\]\s*=\s*['"]([^'"]+)['"]/,
+        /p\s*\.\s*PUBLISHER_LINK\s*=\s*['"]([^'"]+)['"]/,
+      ];
+
       const scripts = document.querySelectorAll('script');
       for (const s of scripts) {
         const c = s.textContent || '';
-        if (c.includes('PUBLISHER_LINK')) {
-          for (const pattern of [
-            /let\s+p\s*=\s*(\{[\s\S]*?\});/,
-            /var\s+p\s*=\s*(\{[\s\S]*?\});/,
-            /const\s+p\s*=\s*(\{[\s\S]*?\});/,
-            /p\s*=\s*(\{[\s\S]*?\});/,
-            /window\.p\s*=\s*(\{[\s\S]*?\});/,
-          ]) {
-            const m = c.match(pattern);
-            if (m) try { return new Function('return ' + m[1])(); } catch {}
+        if (!c.includes('PUBLISHER_LINK')) continue;
+
+        for (const pattern of linkPatterns) {
+          const m = c.match(pattern);
+          if (m) {
+            log('Found PUBLISHER_LINK in inline script via regex:', m[1].slice(0, 50) + '...');
+            return { PUBLISHER_LINK: m[1] };
+          }
+        }
+
+        // Fallback: try to extract full p object (for other config values)
+        for (const pattern of [
+          /let\s+p\s*=\s*(\{[\s\S]*?\});/,
+          /var\s+p\s*=\s*(\{[\s\S]*?\});/,
+          /const\s+p\s*=\s*(\{[\s\S]*?\});/,
+          /p\s*=\s*(\{[\s\S]*?\});/,
+          /window\.p\s*=\s*(\{[\s\S]*?\});/,
+        ]) {
+          const m = c.match(pattern);
+          if (m) try {
+            const obj = new Function('return ' + m[1])();
+            if (obj.PUBLISHER_LINK) {
+              log('Found full config object in script');
+              return obj;
+            }
+          } catch {}
+        }
+      }
+
+      // 3. Check window.p for legacy var declarations
+      if (window.p && window.p.PUBLISHER_LINK) {
+        log('Found PUBLISHER_LINK in window.p');
+        return window.p;
+      }
+
+      // 4. Check data attributes on body
+      const body = document.body;
+      if (body) {
+        for (const attr of body.attributes) {
+          if (attr.name.startsWith('data-') && attr.value.includes('PUBLISHER_LINK')) {
+            try {
+              const config = JSON.parse(attr.value);
+              if (config.PUBLISHER_LINK) {
+                log('Found PUBLISHER_LINK in body data attribute');
+                return config;
+              }
+            } catch {}
           }
         }
       }
+
       return null;
     },
     extractCode() {
