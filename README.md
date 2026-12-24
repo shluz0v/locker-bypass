@@ -13,9 +13,16 @@ The LootLabs extractor checks these sources in priority order:
 
 The core library also checks common global config names and, when accessible, the parent frame as additional fallbacks.
 
+## Nested `cc` Destination
+
+LootLabs may expose a `PUBLISHER_LINK` that leads to a locker URL containing a `cc` query parameter rather than directly to the final destination. The scripts decode that parameter as Base64 JSON and use its `link` field, falling back to `url`. Non-HTTP(S) destinations and malformed or incomplete payloads are rejected.
+
+The same handling runs at document start when the current page URL already contains a usable `cc` parameter, so it does not need to wait for page configuration or scan the DOM. The resulting destination still goes through the redirect loop guards below. The core library exports `unwrapCcParam()` for reuse, and the userscripts expose `LockerBypass.peek(url)` as a read-only way to inspect a URL's decoded `cc` destination.
+
 ## Features
 
 - Decodes `PUBLISHER_LINK` with client-side Base64 and cycling XOR; decoding works offline and makes no server requests.
+- Unwraps LootLabs `cc` query parameters containing a Base64-encoded JSON destination.
 - Extracts Unlockr codes from page input fields or URL parameters.
 - Watches for server-side completion signals: an enabled unlock button, “Mission complete” text, or a URL received through `postMessage`.
 - Retries for single-page applications (SPAs) where page configuration loads later.

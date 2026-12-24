@@ -91,7 +91,13 @@
     }
   }
 
-  function checkRedirectGuard(targetUrl) {
+  /**
+   * @param {string} targetUrl
+   * @param {boolean} [record=true] - Count this attempt against the per-URL
+   *                                 session budget. Pass false in dry-run so a
+   *                                 test doesn't burn the real redirect.
+   */
+  function checkRedirectGuard(targetUrl, record = true) {
     if (!CONFIG.REDIRECT_GUARD) return true;
 
     // 1. Must be valid HTTP/HTTPS URL
@@ -139,13 +145,15 @@
       return false;
     }
 
-    // Increment and store
-    counts[targetUrl] = count + 1;
-    try {
-      sessionStorage.setItem(key, JSON.stringify(counts));
-    } catch {
-      warn('Redirect guard: could not save session redirect count');
-      return false;
+    // Increment and store (skip in dry-run so a test doesn't burn the real redirect)
+    if (record) {
+      counts[targetUrl] = count + 1;
+      try {
+        sessionStorage.setItem(key, JSON.stringify(counts));
+      } catch {
+        warn('Redirect guard: could not save session redirect count');
+        return false;
+      }
     }
 
     return true;
@@ -170,6 +178,136 @@
       new unsafeWindow.Notification(title, { body: text });
     }
   };
+
+  // Set once we have a final target URL (redirected, dry-run logged, or
+  // blocked). Stops retries and late observer callbacks so we never loop.
+  let resolved = false;
+  let retryTimer = null;
+
+  /**
+   * Single funnel for every redirect decision. Runs the guard FIRST so dry-run
+   * shows blocked URLs, then marks us resolved so retries/observers stop.
+   *
+   * @param {string} targetUrl
+   * @param {string} source - Where the URL came from (for console logs)
+   * @returns {boolean} True if a redirect was performed or dry-run logged it
+   */
+  function handleTargetUrl(targetUrl, source = 'unknown') {
+    if (!targetUrl) return false;
+
+    log('Target URL (%s):', source, targetUrl);
+
+    // Guard first, so [DRY RUN] never claims a URL we would actually block.
+    const allowed = checkRedirectGuard(targetUrl, !CONFIG.DRY_RUN);
+    if (!allowed) {
+      warn('Blocked by redirect guard (%s) - stopping retries to avoid a loop', source);
+      resolved = true;
+      stopRetry();
+      return false;
+    }
+
+    if (CONFIG.DRY_RUN) {
+      log('[DRY RUN] Would redirect to:', targetUrl);
+      resolved = true;
+      stopRetry();
+      return true;
+    }
+
+    if (!CONFIG.AUTO_REDIRECT) {
+      log('AUTO_REDIRECT off - leaving page on', targetUrl);
+      resolved = true;
+      stopRetry();
+      return true;
+    }
+
+    notify('Locker Bypass', `Redirecting to: ${targetUrl}`);
+    resolved = true;
+    stopRetry();
+    log('Redirecting...');
+    window.location.href = targetUrl;
+    return true;
+  }
+
+  function stopRetry() {
+    if (retryTimer) { clearInterval(retryTimer); retryTimer = null; }
+  }
+
+  // ============================================================
+  // cc= Parameter Unwrapping
+  // ============================================================
+  /**
+   * Safe Base64 decode with URL-safe + padding support
+   * @param {string} str
+   * @returns {string}
+   */
+  function safeAtob(str) {
+    try {
+      return atob(str);
+    } catch {
+      const normalized = str.replace(/-/g, '+').replace(/_/g, '/');
+      const padded = normalized + '='.repeat((4 - normalized.length % 4) % 4);
+      return atob(padded);
+    }
+  }
+
+  /**
+   * Unwrap a Base64-encoded `?cc=` JSON parameter.
+   *
+   * LootLabs' XOR-decoded PUBLISHER_LINK frequently points straight back at the
+   * locker itself (https://loot-reward.com/t?cc=...). The real destination lives
+   * in the `cc` query param: base64(JSON) with a `link` (or `url`) field, e.g.
+   *   { title, tid, cd, domain, link: 'https://hosters.online-fix.me:2053/...' }
+   *
+   * @param {string} urlStr - URL that may carry a `cc` parameter
+   * @returns {string|null} Final http(s) destination, or null if there is no
+   *                        usable `cc` parameter
+   */
+  function unwrapCcParam(urlStr) {
+    if (!urlStr || typeof urlStr !== 'string') return null;
+
+    // Accept protocol-relative and absolute forms; resolve against the page
+    let parsed;
+    try {
+      parsed = new URL(urlStr, window.location.href);
+    } catch {
+      return null;
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+
+    // URLSearchParams already URL-decodes the value
+    const cc = parsed.searchParams.get('cc');
+    if (!cc) return null;
+
+    let raw;
+    try {
+      // Strip whitespace/newlines that some encodings smuggle in
+      raw = safeAtob(cc.replace(/\s+/g, ''));
+    } catch {
+      log('cc param is not valid Base64');
+      return null;
+    }
+
+    let data;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      log('cc param decoded but is not JSON');
+      return null;
+    }
+    if (!data || typeof data !== 'object') return null;
+
+    // Prefer `link`, fall back to `url`. `domain` is only a CDN host, not a target.
+    const link = data.link || data.url;
+    if (!link || typeof link !== 'string') {
+      log('cc param JSON has no link/url field. Keys:', Object.keys(data));
+      return null;
+    }
+    if (!/^https?:\/\//i.test(link)) {
+      log('cc param link is not http(s):', link);
+      return null;
+    }
+    return link;
+  }
 
   // ============================================================
   // Core Decoding Logic
@@ -386,6 +524,18 @@
   // Main Bypass Logic
   // ============================================================
   async function attemptBypass() {
+    // Already resolved (redirected, dry-run logged, or blocked) - do nothing.
+    if (resolved) return false;
+
+    // Instant bypass: a ?cc= param on the current URL needs no DOM and no
+    // <script> scanning, so check it before anything else - and before the
+    // locker-page gate, since the URL is the one we need to look at.
+    const instant = unwrapCcParam(window.location.href);
+    if (instant) {
+      log('Unwrapped ?cc= from current URL');
+      return handleTargetUrl(instant, 'cc= current URL');
+    }
+
     // Check if we're on a locker page
     const isLockerPage = CONFIG.LOCKER_URL_PATTERNS.some(p => p.test(window.location.href));
     if (!isLockerPage) {
@@ -411,13 +561,22 @@
     log('Found PUBLISHER_LINK, decoding...');
 
     // Decode the link
-    const url = decodePublisherLink(publisherLink);
+    let url = decodePublisherLink(publisherLink);
     if (!url) {
       warn('Failed to decode PUBLISHER_LINK');
       return false;
     }
 
-    log('Decoded target URL:', url);
+    log('XOR-decoded:', url);
+
+    // The decoded link often points back at the locker itself
+    // (https://loot-reward.com/t?cc=...). Unwrap the nested cc= param to get
+    // the real destination instead of redirecting into a loop.
+    const unwrapped = unwrapCcParam(url);
+    if (unwrapped) {
+      log('PUBLISHER_LINK nested a ?cc= param; unwrapped to:', unwrapped);
+      url = unwrapped;
+    }
 
     // Check for unlocker code
     const unlockerCode = extractUnlockerCode();
@@ -428,22 +587,7 @@
       url += `${separator}code=${encodeURIComponent(unlockerCode)}`;
     }
 
-    // Notify user
-    notify('Locker Bypass', `Redirecting to: ${url}`);
-
-    // Redirect
-    if (CONFIG.AUTO_REDIRECT) {
-      if (CONFIG.DRY_RUN) {
-        log('[DRY RUN] Would redirect to:', url);
-      } else if (checkRedirectGuard(url)) {
-        log('Redirecting...');
-        window.location.href = url;
-      } else {
-        log('Redirect blocked by guard');
-      }
-    }
-
-    return true;
+    return handleTargetUrl(url, 'PUBLISHER_LINK');
   }
 
   // ============================================================
@@ -455,10 +599,13 @@
    * to catch the unlock moment.
    */
   function setupFallbackObserver() {
+    if (resolved) return; // terminal state - don't attach observers at all
+
     // Watch for unlock button becoming enabled
     const unlockBtn = document.getElementById('unlockBtn');
     if (unlockBtn) {
       const observer = new MutationObserver(() => {
+        if (resolved) { observer.disconnect(); return; }
         if (!unlockBtn.disabled) {
           log('Unlock button enabled - server-side validation complete');
           notify('Locker Bypass', 'Tasks completed! Click Claim Reward.');
@@ -470,20 +617,13 @@
 
     // Watch for URL change via postMessage (some lockers use iframe)
     window.addEventListener('message', (event) => {
+      if (resolved) return; // terminal state - ignore late callbacks
       if (event.data?.url && typeof event.data.url === 'string') {
         if (event.data.url.startsWith('http')) {
           log('Received URL via postMessage:', event.data.url);
-          notify('Locker Bypass', 'Redirecting...');
-          if (CONFIG.AUTO_REDIRECT) {
-            if (CONFIG.DRY_RUN) {
-              log('[DRY RUN] Would redirect to:', event.data.url);
-            } else if (checkRedirectGuard(event.data.url)) {
-              log('Redirecting...');
-              window.location.href = event.data.url;
-            } else {
-              log('PostMessage redirect blocked by guard');
-            }
-          }
+          // Unwrap a nested ?cc= if the locker posts back at itself
+          const unwrapped = unwrapCcParam(event.data.url) || event.data.url;
+          handleTargetUrl(unwrapped, 'postMessage');
         }
       }
     });
@@ -492,6 +632,7 @@
     const readyText = document.getElementById('readyText');
     if (readyText) {
       const observer = new MutationObserver(() => {
+        if (resolved) { observer.disconnect(); return; }
         if (readyText.classList.contains('show') || readyText.style.display !== 'none') {
           log('Mission complete text shown');
           notify('Locker Bypass', 'Mission complete! Redirecting...');
@@ -506,56 +647,72 @@
   // Initialization
   // ============================================================
   function init() {
+    if (resolved) return;
     log('Initializing Locker Bypass');
 
     // Try immediate bypass
     attemptBypass().then(success => {
-      if (!success) {
-        log('Immediate bypass failed, setting up fallback observer');
-        setupFallbackObserver();
-      }
+      if (success || resolved) { stopRetry(); return; }
+      log('Immediate bypass failed, setting up fallback observer');
+      setupFallbackObserver();
     });
 
-    // Also try when DOM is ready (for dynamically loaded configs)
-    if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', () => {
-        setTimeout(() => attemptBypass().then(success => {
-          if (!success) setupFallbackObserver();
-        }), 500);
+    // One delayed re-attempt for dynamically loaded configs
+    const scheduleRecheck = () => setTimeout(() => {
+      if (resolved) return;
+      attemptBypass().then(success => {
+        if (success || resolved) { stopRetry(); return; }
+        setupFallbackObserver();
       });
+    }, 500);
+
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', scheduleRecheck);
     } else {
-      setTimeout(() => attemptBypass().then(success => {
-        if (!success) setupFallbackObserver();
-      }), 500);
+      scheduleRecheck();
     }
 
     // Periodic retry for SPAs
+    stopRetry();
     let retries = 0;
     const maxRetries = 10;
-    const interval = setInterval(() => {
-      if (retries >= maxRetries) {
-        clearInterval(interval);
-        return;
-      }
+    retryTimer = setInterval(() => {
+      if (resolved || retries >= maxRetries) { stopRetry(); return; }
       retries++;
-      attemptBypass().then(success => {
-        if (success) clearInterval(interval);
-      });
+      attemptBypass();
     }, 2000);
   }
 
-  // Start
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
-    init();
+  // Start. The cc= unwrap needs no DOM, so try immediately at document-start
+  // rather than waiting for DOMContentLoaded.
+  const instantBypass = unwrapCcParam(window.location.href);
+  if (instantBypass) {
+    log('Unwrapped ?cc= from current URL at document-start');
+    handleTargetUrl(instantBypass, 'cc= current URL (document-start)');
+  }
+
+  if (!resolved) {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', init);
+    } else {
+      init();
+    }
   }
 
   // Expose for debugging
   window.LockerBypass = {
     decodePublisherLink,
+    unwrapCcParam,
+    checkRedirectGuard,
     extractConfig,
     attemptBypass,
     CONFIG,
+    isResolved: () => resolved,
+    // Convenience: LockerBypass.peek() shows what we'd do, without acting
+    peek(url = window.location.href) {
+      const cc = unwrapCcParam(url);
+      console.log('[LockerBypass] peek:', url, '-> cc-unwrapped:', cc);
+      return cc;
+    },
   };
 })();
